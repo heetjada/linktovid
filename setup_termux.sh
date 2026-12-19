@@ -49,5 +49,12 @@ else
 fi
 
 curl -fsSL "https://raw.githubusercontent.com/heetjada/linktovid/main/install_cryptg.sh" -o ~/install_cryptg.sh 2>/dev/null || true
+# Prompt user for Termux background & Appear-on-top permissions (prevents Android RUN_COMMAND block)
+echo "[Permissions] Opening Termux permission prompts (Allow / Unrestricted)..."
+if command -v am >/dev/null 2>&1; then
+    am start -a android.settings.action.MANAGE_OVERLAY_PERMISSION -d "package:com.termux" >/dev/null 2>&1 || true
+    sleep 1
+    am start -a android.settings.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS -d "package:com.termux" >/dev/null 2>&1 || true
+fi
 
 echo "LINKTOVID_SETUP_OK"
