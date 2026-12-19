@@ -1,0 +1,20 @@
+{
+  "version": 2,
+  "defaultBotId": "1",
+  "bots": [
+    {
+      "id": "1",
+      "name": "Linktovid (@heetjada_bot)",
+      "apiId": 33243174,
+      "apiHash": "140968e2acab6488b3b4f9f42d74e2bc",
+      "botToken": "9298522690:AAFLX3vgdJuRXqBcQJW5m_aTVs1Zu98KplU",
+      "targetChatId": "5407085051",
+      "backupChannelId": "-1005856573940",
+      "backupChannelLink": "https://t.me/+0shfj5Rk8vVjYWVl",
+      "powerMode": "AUTO_OFF_3M",
+      "scheduleStart": "08:00",
+      "scheduleEnd": "23:00",
+      "largeFileMode": "SPLIT"
+    }
+  ]
+}

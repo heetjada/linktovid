@@ -1,0 +1,1 @@
+# Linktovid Rapid ProGuard Rules

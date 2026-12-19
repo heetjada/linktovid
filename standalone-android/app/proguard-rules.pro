@@ -1,0 +1,1 @@
+# Linktovid Standalone ProGuard Rules

@@ -1,0 +1,91 @@
+name: Build All 4 Linktovid Editions
+
+on:
+  push:
+    branches: [ main, master ]
+  workflow_dispatch:
+
+jobs:
+  build-rapid-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: rapid-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Rapid Debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linktovid-Rapid-debug-apk
+          path: rapid-android/app/build/outputs/apk/debug/app-debug.apk
+
+  build-standalone-apk:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: standalone-android
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: 17
+      - uses: gradle/actions/setup-gradle@v4
+        with:
+          gradle-version: '8.9'
+      - name: Build Standalone Debug APK
+        run: gradle assembleDebug --no-daemon
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linktovid-Standard-debug-apk
+          path: standalone-android/app/build/outputs/apk/debug/app-debug.apk
+
+  build-windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build Standard Windows EXE
+        run: pyinstaller --noconfirm --onefile --windowed --icon=icon.ico --name="Linktovid-Windows" --add-data "icon.ico;." --add-data "logo.png;." --add-data "linktovid_bot.py;." "linktovid_windows_gui.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linktovid-Windows-exe
+          path: windows/dist/Linktovid-Windows.exe
+
+  build-rapid-windows-exe:
+    runs-on: windows-latest
+    defaults:
+      run:
+        working-directory: rapid-windows
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install Dependencies
+        run: |
+          python -m pip install --upgrade pip
+          pip install -r requirements.txt pyinstaller
+      - name: Build Rapid Windows EXE
+        run: pyinstaller --noconfirm --onefile --windowed --icon=icon.ico --name="Linktovid-Rapid-Windows" --add-data "icon.ico;." --add-data "logo.png;." --add-data "linktovid_bot.py;." "linktovid_rapid_windows_gui.py"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Linktovid-Rapid-Windows-exe
+          path: rapid-windows/dist/Linktovid-Rapid-Windows.exe
