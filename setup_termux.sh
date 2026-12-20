@@ -25,11 +25,11 @@ pip install -U --prefer-binary telethon yt-dlp
 echo "[4/5] Checking optional cryptg fast-upload accelerator..."
 if python -c "import cryptg" >/dev/null 2>&1; then
     echo "cryptg is already installed and active."
-elif curl -fsSL "https://raw.githubusercontent.com/heetjada/linktovid/main/cryptg.whl" -o /tmp/cryptg.whl 2>/dev/null && pip install --no-deps --force-reinstall /tmp/cryptg.whl >/dev/null 2>&1; then
-    rm -f /tmp/cryptg.whl
+elif curl -fsSL "https://raw.githubusercontent.com/heetjada/linktovid/main/cryptg-0.6.1-cp314-cp314-android_24_arm64_v8a.whl" -o /tmp/cryptg-0.6.1-cp314-cp314-android_24_arm64_v8a.whl 2>/dev/null && pip install --no-deps --force-reinstall /tmp/cryptg-0.6.1-cp314-cp314-android_24_arm64_v8a.whl >/dev/null 2>&1; then
+    rm -f /tmp/cryptg-0.6.1-cp314-cp314-android_24_arm64_v8a.whl
     echo "Installed prebuilt cryptg wheel in ~1s."
 else
-    rm -f /tmp/cryptg.whl 2>/dev/null || true
+    rm -f /tmp/cryptg-0.6.1-cp314-cp314-android_24_arm64_v8a.whl 2>/dev/null || true
     echo "Skipping source build of cryptg during setup (avoids Termux Python 3.14 hang)."
     echo "Optional later: run 'bash ~/install_cryptg.sh' with verbose output."
 fi
