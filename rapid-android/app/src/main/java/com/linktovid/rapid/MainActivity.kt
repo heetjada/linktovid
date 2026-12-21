@@ -104,6 +104,21 @@ fun MainScreen(
     }
     val pm = remember { context.getSystemService(Context.POWER_SERVICE) as PowerManager }
     var batteryIgnored by remember { mutableStateOf(pm.isIgnoringBatteryOptimizations(context.packageName)) }
+    var showTermuxBatteryDialog by remember { mutableStateOf(false) }
+    val openTermuxBatterySettings: () -> Unit = {
+        runCatching {
+            val i = Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS).apply {
+                data = Uri.parse("package:com.termux")
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(i)
+        }.onFailure {
+            val i = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
+                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            }
+            context.startActivity(i)
+        }
+    }
 
     val termuxPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
@@ -140,7 +155,29 @@ fun MainScreen(
             if (!batteryIgnored) {
                 requestBatteryExclusion()
             }
+            if (TermuxBridge.isTermuxInstalled(context) && !pm.isIgnoringBatteryOptimizations("com.termux")) {
+                showTermuxBatteryDialog = true
+            }
         }
+    }
+
+    if (showTermuxBatteryDialog) {
+        AlertDialog(
+            onDismissRequest = { showTermuxBatteryDialog = false },
+            title = { Text("Exclude Termux from Battery Saver") },
+            text = {
+                Text("Android blocks Linktovid Rapid from starting Termux in the background unless Termux is set to Unrestricted battery. Tap below → Battery → Unrestricted.")
+            },
+            confirmButton = {
+                Button(onClick = {
+                    showTermuxBatteryDialog = false
+                    openTermuxBatterySettings()
+                }) { Text("Open Termux Battery") }
+            },
+            dismissButton = {
+                TextButton(onClick = { showTermuxBatteryDialog = false }) { Text("Later") }
+            }
+        )
     }
 
     Scaffold(
@@ -616,8 +653,8 @@ fun BotEditorDialog(
     var botToken by remember { mutableStateOf(initial.botToken) }
     var chatId by remember { mutableStateOf(initial.targetChatId) }
     var powerMode by remember { mutableStateOf(initial.powerMode) }
-    var scheduleStart by remember { mutableStateOf(initial.scheduleStart.ifBlank { "08:00 AM" }) }
-    var scheduleEnd by remember { mutableStateOf(initial.scheduleEnd.ifBlank { "11:00 PM" }) }
+    var scheduleStart by remember { mutableStateOf(to24HourStr(initial.scheduleStart.ifBlank { "08:00" })) }
+    var scheduleEnd by remember { mutableStateOf(to24HourStr(initial.scheduleEnd.ifBlank { "23:00" })) }
     var scheduleDays by remember {
         mutableStateOf(initial.scheduleDays.ifEmpty { listOf(AppDefaults.todayCode()) })
     }
@@ -658,9 +695,45 @@ fun BotEditorDialog(
                     }
                 }
                 if (powerMode == PowerMode.SCHEDULED) {
-                    TimeAmPmSelector("Start Time", scheduleStart) { scheduleStart = it }
-                    TimeAmPmSelector("End Time", scheduleEnd) { scheduleEnd = it }
-                    Text("Days (defaults to today)", style = MaterialTheme.typography.labelMedium)
+                    Text("Alarm Schedule (24-Hour)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        AlarmTime24Card(
+                            label = "From",
+                            value24 = scheduleStart,
+                            modifier = Modifier.weight(1f),
+                            onChange = { scheduleStart = it }
+                        )
+                        AlarmTime24Card(
+                            label = "To",
+                            value24 = scheduleEnd,
+                            modifier = Modifier.weight(1f),
+                            onChange = { scheduleEnd = it }
+                        )
+                    }
+                    Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        val todayOnly = scheduleDays == listOf(AppDefaults.todayCode())
+                        val weekdays = listOf("MON", "TUE", "WED", "THU", "FRI")
+                        val allCodes = AppDefaults.ALL_DAYS.map { it.first }
+                        FilterChip(
+                            selected = todayOnly,
+                            onClick = { scheduleDays = listOf(AppDefaults.todayCode()) },
+                            label = { Text("Today") }
+                        )
+                        FilterChip(
+                            selected = scheduleDays.sorted() == weekdays.sorted(),
+                            onClick = { scheduleDays = weekdays },
+                            label = { Text("Weekdays") }
+                        )
+                        FilterChip(
+                            selected = scheduleDays.sorted() == allCodes.sorted(),
+                            onClick = { scheduleDays = allCodes },
+                            label = { Text("Every day") }
+                        )
+                    }
+                    Text("Select 1 day (single-day) or multiple days:", style = MaterialTheme.typography.labelSmall)
                     Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                         AppDefaults.ALL_DAYS.chunked(4).forEach { rowDays ->
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
@@ -727,8 +800,8 @@ fun BotEditorDialog(
                         backupChannelId = backupId.trim(),
                         backupChannelLink = backupLink.trim(),
                         powerMode = powerMode,
-                        scheduleStart = scheduleStart.trim().ifBlank { "08:00 AM" },
-                        scheduleEnd = scheduleEnd.trim().ifBlank { "11:00 PM" },
+                        scheduleStart = to24HourStr(scheduleStart.trim().ifBlank { "08:00" }),
+                        scheduleEnd = to24HourStr(scheduleEnd.trim().ifBlank { "23:00" }),
                         scheduleDays = scheduleDays.ifEmpty { listOf(AppDefaults.todayCode()) },
                         largeFileMode = largeFileMode
                     )
@@ -889,6 +962,60 @@ fun TimeAmPmSelector(
             }
             FilterChip(selected = amPm == "AM", onClick = { emit(hour, minute, "AM") }, label = { Text("AM") })
             FilterChip(selected = amPm == "PM", onClick = { emit(hour, minute, "PM") }, label = { Text("PM") })
+        }
+    }
+}
+
+
+fun to24HourStr(raw: String): String {
+    val clean = raw.trim().uppercase()
+    val isPm = clean.contains("PM")
+    val isAm = clean.contains("AM")
+    val timeOnly = clean.replace("AM", "").replace("PM", "").trim()
+    val parts = timeOnly.split(":")
+    var h = parts.getOrNull(0)?.toIntOrNull() ?: 8
+    val m = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+    if (isPm && h in 1..11) h += 12
+    if (isAm && h == 12) h = 0
+    h = h.coerceIn(0, 23)
+    return "%02d:%02d".format(h, m)
+}
+
+@Composable
+fun AlarmTime24Card(
+    label: String,
+    value24: String,
+    modifier: Modifier = Modifier,
+    onChange: (String) -> Unit
+) {
+    val context = LocalContext.current
+    val normalized = to24HourStr(value24)
+    val parts = normalized.split(":")
+    val hour = parts.getOrNull(0)?.toIntOrNull()?.coerceIn(0, 23) ?: 8
+    val minute = parts.getOrNull(1)?.toIntOrNull()?.coerceIn(0, 59) ?: 0
+    OutlinedCard(
+        modifier = modifier.clickable {
+            android.app.TimePickerDialog(
+                context,
+                { _, selectedHour, selectedMin ->
+                    onChange("%02d:%02d".format(selectedHour, selectedMin))
+                },
+                hour,
+                minute,
+                true
+            ).show()
+        }
+    ) {
+        Column(
+            modifier = Modifier.fillMaxWidth().padding(vertical = 10.dp, horizontal = 12.dp),
+            horizontalAlignment = Alignment.CenterHorizontally
+        ) {
+            Text(label, style = MaterialTheme.typography.labelSmall)
+            Text(
+                normalized,
+                style = MaterialTheme.typography.headlineSmall,
+                fontWeight = FontWeight.Bold
+            )
         }
     }
 }

@@ -49,6 +49,7 @@ else
 fi
 
 curl -fsSL "https://raw.githubusercontent.com/heetjada/linktovid/main/install_cryptg.sh" -o ~/install_cryptg.sh 2>/dev/null || true
+
 # Prompt user for Termux background & Appear-on-top permissions (prevents Android RUN_COMMAND block)
 echo "[Permissions] Opening Termux permission prompts (Allow / Unrestricted)..."
 if command -v am >/dev/null 2>&1; then

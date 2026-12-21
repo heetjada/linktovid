@@ -6,6 +6,7 @@ import re
 import shutil
 import subprocess
 import sys
+import threading
 import time
 import urllib.parse
 import urllib.request
@@ -560,8 +561,11 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
     out_name = os.path.basename(out_path)
     cmd = [
         "aria2c", "-x", "16", "-s", "16", "-k", "1M",
+        "--max-connection-per-server=16", "--summary-interval=3",
+        "--disable-ipv6=true", "--async-dns=false",
         "--file-allocation=none", "--continue=true",
-        "--max-tries=8", "--retry-wait=2", "--connect-timeout=15", "--timeout=20",
+        "--lowest-speed-limit=50K", "--max-tries=3", "--retry-wait=2",
+        "--connect-timeout=10", "--timeout=15",
         "--user-agent", BROWSER_UA,
         "--referer", referer,
         "-d", out_dir, "-o", out_name, url,
@@ -569,6 +573,34 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     job["proc"] = proc
     last_edit = 0.0
+    last_progress_ts = time.monotonic()
+    last_size = -1
+    stalled = False
+
+    def watchdog():
+        nonlocal stalled, last_progress_ts, last_size
+        while proc.poll() is None:
+            time.sleep(5)
+            if job["cancelled"]:
+                proc.kill()
+                return
+            try:
+                cur_size = os.path.getsize(out_path) if os.path.exists(out_path) else 0
+            except Exception:
+                cur_size = 0
+            if cur_size > last_size:
+                last_size = cur_size
+                last_progress_ts = time.monotonic()
+            elif (time.monotonic() - last_progress_ts) >= 45:
+                stalled = True
+                try:
+                    proc.kill()
+                except Exception:
+                    pass
+                return
+
+    wd_thread = threading.Thread(target=watchdog, daemon=True)
+    wd_thread.start()
     try:
         if proc.stdout:
             for line in proc.stdout:
@@ -593,10 +625,33 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
                             loop,
                         )
         rc = proc.wait(timeout=1800)
-        return rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
+        if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
+            return True
+        if job["cancelled"]:
+            return False
+        # Resume/finish cleanly with 4x aria2 (great for stalled 99% chunks) then curl -C -
+        if stalled or rc != 0:
+            asyncio.run_coroutine_threadsafe(
+                safe_edit(status_msg, "Resuming stalled download (4x)...", buttons=btn),
+                loop,
+            )
+            cmd_4x = [
+                "aria2c", "-x", "4", "-s", "4", "-k", "1M",
+                "--max-connection-per-server=4", "--summary-interval=3",
+                "--disable-ipv6=true", "--async-dns=false",
+                "--file-allocation=none", "--continue=true",
+                "--lowest-speed-limit=50K", "--max-tries=3", "--retry-wait=2",
+                "--connect-timeout=10", "--timeout=15",
+                "--user-agent", BROWSER_UA,
+                "--referer", referer,
+                "-d", out_dir, "-o", out_name, url,
+            ]
+            rc2 = run_cancellable(cmd_4x, job, timeout=600)
+            if rc2 == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
+                return True
+        return False
     finally:
         job["proc"] = None
-
 
 def download_direct_curl(url: str, out_path: str, job: dict) -> bool:
     if not shutil.which("curl"):
