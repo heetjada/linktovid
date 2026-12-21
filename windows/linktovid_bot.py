@@ -224,7 +224,7 @@ if "--watch" in sys.argv:
 import asyncio
 import hashlib
 import shutil
-from urllib.parse import urlparse
+from urllib.parse import urlparse, unquote
 
 from telethon import Button, TelegramClient, events
 from telethon.errors import FloodWaitError
@@ -345,7 +345,57 @@ def cancel_button(job_id: int):
     return [Button.inline("❌ Cancel", data=f"cancel:{job_id}".encode())]
 
 
-def title_buttons(job_id: int):
+_GENERIC_TITLES = {
+    "video", "file", "index", "master", "playlist", "stream", "media", "download",
+    "720", "720p", "1080", "1080p", "480", "480p", "360", "360p", "240", "240p",
+    "1440", "1440p", "2160", "2160p", "4k", "hd", "fhd", "uhd", "sd", "mp4",
+}
+
+
+def detect_auto_title(url: str) -> str:
+    """Detect a clean title from a direct video URL filename or fast yt-dlp metadata lookup."""
+    try:
+        path = unquote(urlparse(url).path or "")
+        base = os.path.basename(path.rstrip("/"))
+        stem = re.sub(r"\.(mp4|mkv|webm|mov|avi|m4v|ts|vid|flv)$", "", base, flags=re.IGNORECASE)
+        cleaned = re.sub(r"[_]+", " ", stem)
+        cleaned = re.sub(r"\s+", " ", cleaned).strip(" -._")
+        if cleaned:
+            low = cleaned.lower()
+            is_junk = (
+                low in _GENERIC_TITLES
+                or len(cleaned) < 3
+                or re.fullmatch(r"[0-9]+", cleaned) is not None
+                or (re.fullmatch(r"[a-f0-9-]{12,}", low) is not None)
+            )
+            if not is_junk:
+                return cleaned[:120]
+    except Exception:
+        pass
+    # Fallback for non-direct video pages (YouTube, Instagram, etc.)
+    if not looks_like_direct_video(url) and shutil.which("yt-dlp"):
+        try:
+            proc = subprocess.run(
+                ["yt-dlp", "--skip-download", "--no-warnings", "--no-playlist", "--print", "%(title)s", url],
+                capture_output=True, text=True, timeout=10,
+            )
+            title = (proc.stdout or "").strip().splitlines()
+            if proc.returncode == 0 and title and title[0].strip() and title[0].strip().lower() != "na":
+                return title[0].strip()[:120]
+        except Exception:
+            pass
+    return ""
+
+
+def title_buttons(job_id: int, has_auto: bool = False):
+    if has_auto:
+        return [
+            [Button.inline("✅ Use Auto Title", data=f"autotitle:{job_id}".encode())],
+            [
+                Button.inline("⏭️ No Title", data=f"notitle:{job_id}".encode()),
+                Button.inline("❌ Cancel", data=f"cancel:{job_id}".encode()),
+            ],
+        ]
     return [[
         Button.inline("⏭️ No Title", data=f"notitle:{job_id}".encode()),
         Button.inline("❌ Cancel", data=f"cancel:{job_id}".encode()),
@@ -788,6 +838,12 @@ async def callback_handler(event):
         if pending and pending.get("job_id") == job_id and not pending["future"].done():
             pending["future"].set_result(None)
         await event.answer("Cancelling...")
+    elif data.startswith("autotitle:"):
+        job_id = int(data.split(":", 1)[1])
+        pending = pending_titles.get(event.chat_id)
+        if pending and pending.get("job_id") == job_id and not pending["future"].done():
+            pending["future"].set_result(pending.get("auto_title", ""))
+        await event.answer("Using auto-detected title...")
     elif data.startswith("notitle:"):
         job_id = int(data.split(":", 1)[1])
         pending = pending_titles.get(event.chat_id)
@@ -810,12 +866,20 @@ async def process_video_job(chat_id: int, url: str, status_msg, reply_to_id: int
     try:
         custom_title = preset_title
         if custom_title is None:
+            auto_title = await loop.run_in_executor(None, detect_auto_title, url)
             fut = loop.create_future()
-            pending_titles[chat_id] = {"future": fut, "job_id": job_id}
+            pending_titles[chat_id] = {"future": fut, "job_id": job_id, "auto_title": auto_title}
+            if auto_title:
+                prompt_text = (
+                    f"Detected title:\n{auto_title}\n\n"
+                    "Send a new title within 30s to edit, or tap a button (keeps auto title on timeout):"
+                )
+            else:
+                prompt_text = "Send a title for this video within 30s (or tap No Title):"
             await safe_edit(
                 status_msg,
-                "Send a title for this video within 30s (or tap No Title):",
-                buttons=title_buttons(job_id),
+                prompt_text,
+                buttons=title_buttons(job_id, has_auto=bool(auto_title)),
             )
             try:
                 res = await asyncio.wait_for(fut, timeout=30.0)
@@ -823,7 +887,7 @@ async def process_video_job(chat_id: int, url: str, status_msg, reply_to_id: int
                     raise asyncio.CancelledError()
                 custom_title = res
             except asyncio.TimeoutError:
-                custom_title = ""
+                custom_title = auto_title
             finally:
                 pending_titles.pop(chat_id, None)
 
