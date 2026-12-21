@@ -602,24 +602,91 @@ def looks_like_direct_video(url: str) -> bool:
     return False
 
 
-def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, btn) -> bool:
-    if not shutil.which("aria2c"):
-        return False
-    parsed = urlparse(url)
-    referer = f"{parsed.scheme}://{parsed.netloc}/"
+def _pick_best_html_video(candidates: list) -> str:
+    bad_tokens = ("blank.mp4", "fluidplayer.com/static", "/static/", "preview", "trailer", "thumb", "poster", "sprite", "ad_", "ads/")
+    cleaned = []
+    seen = set()
+    for raw in candidates:
+        u = raw.strip().replace("\\/", "/").replace("&amp;", "&").strip("'\" ")
+        if not u.startswith(("http://", "https://")):
+            continue
+        low = u.lower()
+        if any(tok in low for tok in bad_tokens):
+            continue
+        if u in seen:
+            continue
+        seen.add(u)
+        cleaned.append(u)
+    if not cleaned:
+        return ""
+    mp4s = [u for u in cleaned if ".mp4" in u.lower()]
+    if mp4s:
+        return mp4s[0]
+    return cleaned[0]
+
+
+def extract_html_video_url(page_url: str) -> str:
+    """Scrape a direct video URL (.mp4/.mkv/.webm) from a webpage HTML response."""
+    import urllib.request
+    try:
+        req = urllib.request.Request(
+            page_url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Referer": page_url,
+            },
+        )
+        with urllib.request.urlopen(req, timeout=12) as resp:
+            ctype = (resp.headers.get("Content-Type") or "").lower()
+            if "text/html" not in ctype and "application/xhtml" not in ctype and ctype != "":
+                return ""
+            html = resp.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
+    except Exception:
+        return ""
+
+    patterns = [
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
+        r'["\']?(?:file|video_url|contentUrl|src)["\']?\s*[:=]\s*["\'](https?:\\?/\\?/[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
+        r'(https?://[^"\'\s<>]+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\'\s<>]*)?)',
+    ]
+    found = []
+    for pat in patterns:
+        found.extend(re.findall(pat, html, flags=re.IGNORECASE))
+    return _pick_best_html_video(found)
+
+
+def _run_aria2_with_progress(
+    url: str,
+    out_path: str,
+    loop,
+    status_msg,
+    job: dict,
+    btn,
+    conns: int,
+    referer: str,
+    low_speed_limit: str = "",
+    prefix: str = "Downloading",
+    timeout_sec: int = 1800,
+) -> tuple:
     out_dir = os.path.dirname(out_path)
     out_name = os.path.basename(out_path)
     cmd = [
-        "aria2c", "-x", "16", "-s", "16", "-k", "1M",
-        "--max-connection-per-server=16", "--summary-interval=3",
+        "aria2c", "-x", str(conns), "-s", str(conns), "-k", "1M",
+        f"--max-connection-per-server={conns}", "--summary-interval=3",
         "--disable-ipv6=true", "--async-dns=false",
         "--file-allocation=none", "--continue=true",
-        "--lowest-speed-limit=50K", "--max-tries=3", "--retry-wait=2",
-        "--connect-timeout=10", "--timeout=15",
+        "--max-tries=3", "--retry-wait=2",
+        "--connect-timeout=15", "--timeout=30",
         "--user-agent", BROWSER_UA,
         "--referer", referer,
-        "-d", out_dir, "-o", out_name, url,
     ]
+    if low_speed_limit:
+        cmd.append(f"--lowest-speed-limit={low_speed_limit}")
+    cmd.extend(["-d", out_dir, "-o", out_name, url])
+
     proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
     job["proc"] = proc
     last_edit = 0.0
@@ -656,7 +723,7 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
             for line in proc.stdout:
                 if job["cancelled"]:
                     proc.kill()
-                    return False
+                    return False, False
                 m_full = re.search(r"([0-9.]+[A-Za-z]+)/([0-9.]+[A-Za-z]+)\((\d+)%\)", line)
                 m_pct = re.search(r"\((\d+)%\)", line)
                 if m_full or m_pct:
@@ -667,52 +734,65 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
                             done_s, tot_s, pct = m_full.group(1), m_full.group(2), m_full.group(3)
                             dl_m = re.search(r"DL:([0-9.]+[A-Za-z]+)", line)
                             sp_s = f" • {dl_m.group(1)}/s" if dl_m else ""
-                            label = f"Downloading (16x)... {pct}% ({done_s} / {tot_s}{sp_s})"
+                            label = f"{prefix} ({conns}x)... {pct}% ({done_s} / {tot_s}{sp_s})"
                         else:
-                            label = f"Downloading (16x)... {m_pct.group(1)}%"
+                            label = f"{prefix} ({conns}x)... {m_pct.group(1)}%"
                         asyncio.run_coroutine_threadsafe(
                             safe_edit(status_msg, label, buttons=btn),
                             loop,
                         )
-        rc = proc.wait(timeout=1800)
-        if rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
-            return True
-        if job["cancelled"]:
-            return False
-        # Resume/finish cleanly with 4x aria2 (great for stalled 99% chunks) then curl -C -
-        if stalled or rc != 0:
-            asyncio.run_coroutine_threadsafe(
-                safe_edit(status_msg, "Resuming stalled download (4x)...", buttons=btn),
-                loop,
-            )
-            cmd_4x = [
-                "aria2c", "-x", "4", "-s", "4", "-k", "1M",
-                "--max-connection-per-server=4", "--summary-interval=3",
-                "--disable-ipv6=true", "--async-dns=false",
-                "--file-allocation=none", "--continue=true",
-                "--lowest-speed-limit=50K", "--max-tries=3", "--retry-wait=2",
-                "--connect-timeout=10", "--timeout=15",
-                "--user-agent", BROWSER_UA,
-                "--referer", referer,
-                "-d", out_dir, "-o", out_name, url,
-            ]
-            rc2 = run_cancellable(cmd_4x, job, timeout=600)
-            if rc2 == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000:
-                return True
-        return False
+        rc = proc.wait(timeout=timeout_sec)
+        ok = rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
+        return ok, stalled
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False, True
     finally:
         job["proc"] = None
 
-def download_direct_curl(url: str, out_path: str, job: dict) -> bool:
+
+def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, btn, referer: str = "") -> bool:
+    if not shutil.which("aria2c"):
+        return False
+    parsed = urlparse(url)
+    ref = referer or f"{parsed.scheme}://{parsed.netloc}/"
+
+    ok, _ = _run_aria2_with_progress(
+        url, out_path, loop, status_msg, job, btn,
+        conns=16, referer=ref, low_speed_limit="50K",
+        prefix="Downloading", timeout_sec=1800,
+    )
+    if ok:
+        return True
+    if job["cancelled"]:
+        return False
+
+    asyncio.run_coroutine_threadsafe(
+        safe_edit(status_msg, "Resuming download (4x)...", buttons=btn),
+        loop,
+    )
+    ok4, _ = _run_aria2_with_progress(
+        url, out_path, loop, status_msg, job, btn,
+        conns=4, referer=ref, low_speed_limit="",
+        prefix="Resuming", timeout_sec=1200,
+    )
+    return ok4
+
+
+def download_direct_curl(url: str, out_path: str, job: dict, referer: str = "") -> bool:
     if not shutil.which("curl"):
         return False
     parsed = urlparse(url)
-    referer = f"{parsed.scheme}://{parsed.netloc}/"
+    ref = referer or f"{parsed.scheme}://{parsed.netloc}/"
     cmd = [
         "curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3",
-        "-A", BROWSER_UA, "-e", referer, "-o", out_path, url,
+        "--connect-timeout", "15", "--max-time", "1800",
+        "-A", BROWSER_UA, "-e", ref, "-o", out_path, url,
     ]
-    rc = run_cancellable(cmd, job, timeout=1800)
+    rc = run_cancellable(cmd, job, timeout=1860)
     return rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
 
 
@@ -761,7 +841,7 @@ def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, b
             "retries": 10,
             "fragment_retries": 10,
             "concurrent_fragment_downloads": 16,
-            "http_headers": {"User-Agent": BROWSER_UA},
+            "http_headers": {"User-Agent": BROWSER_UA, "Referer": url},
             "progress_hooks": [progress_hook],
         }
         if shutil.which("aria2c"):
@@ -770,12 +850,31 @@ def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, b
                 "default": ["-x", "16", "-s", "16", "-k", "1M", "--min-split-size=1M", "--file-allocation=none"]
             }
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            info = ydl.extract_info(url, download=True)
-            downloaded_file = ydl.prepare_filename(info)
-            mp4_candidate = os.path.splitext(downloaded_file)[0] + ".mp4"
-            if os.path.exists(mp4_candidate):
-                downloaded_file = mp4_candidate
+        ydl_err = None
+        try:
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                info = ydl.extract_info(url, download=True)
+                downloaded_file = ydl.prepare_filename(info)
+                mp4_candidate = os.path.splitext(downloaded_file)[0] + ".mp4"
+                if os.path.exists(mp4_candidate):
+                    downloaded_file = mp4_candidate
+        except Exception as e:
+            ydl_err = e
+
+        # Fallback for unsupported HTML video pages: scrape direct .mp4 and pass page URL as Referer
+        if (downloaded_file is None or not os.path.exists(downloaded_file)) and not job["cancelled"]:
+            asyncio.run_coroutine_threadsafe(
+                safe_edit(status_msg, "Scanning webpage for direct video stream...", buttons=btn),
+                loop,
+            )
+            scraped_url = extract_html_video_url(url)
+            if scraped_url:
+                if download_direct_aria2(scraped_url, direct_path, loop, status_msg, job, btn, referer=url):
+                    downloaded_file = direct_path
+                elif not job["cancelled"] and download_direct_curl(scraped_url, direct_path, job, referer=url):
+                    downloaded_file = direct_path
+            elif ydl_err is not None:
+                raise ydl_err
 
     if job["cancelled"]:
         raise asyncio.CancelledError()
@@ -791,7 +890,6 @@ def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, b
         "height": height,
         "thumb": thumb_path,
     }
-
 
 client = TelegramClient(SESSION_PATH, API_ID, API_HASH).start(bot_token=BOT_TOKEN)
 
