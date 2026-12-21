@@ -120,6 +120,40 @@ fun MainScreen(
         }
     }
 
+    val maybeShowTermuxBatteryDialog: () -> Unit = {
+        if (TermuxBridge.isTermuxInstalled(context) && !pm.isIgnoringBatteryOptimizations("com.termux")) {
+            showTermuxBatteryDialog = true
+        }
+    }
+
+    var chainingPerms by remember { mutableStateOf(false) }
+
+    val batteryLauncher = rememberLauncherForActivityResult(
+        ActivityResultContracts.StartActivityForResult()
+    ) {
+        batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
+        if (chainingPerms) {
+            chainingPerms = false
+            maybeShowTermuxBatteryDialog()
+        }
+    }
+
+    val requestBatteryExclusion: () -> Unit = {
+        val primary = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
+            data = Uri.parse("package:${context.packageName}")
+        }
+        val fallback = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS)
+        val launched = runCatching { batteryLauncher.launch(primary) }.isSuccess ||
+            runCatching { batteryLauncher.launch(fallback) }.isSuccess
+        if (!launched) {
+            batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
+            if (chainingPerms) {
+                chainingPerms = false
+                maybeShowTermuxBatteryDialog()
+            }
+        }
+    }
+
     val termuxPermLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
@@ -127,37 +161,28 @@ fun MainScreen(
         if (!granted) {
             Toast.makeText(context, "If blocked, tap Open App Permissions to allow Termux.", Toast.LENGTH_LONG).show()
         }
-    }
-
-    val requestBatteryExclusion: () -> Unit = {
-        runCatching {
-            val i = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-                data = Uri.parse("package:${context.packageName}")
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        if (chainingPerms) {
+            batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
+            if (!batteryIgnored) {
+                requestBatteryExclusion()
+            } else {
+                chainingPerms = false
+                maybeShowTermuxBatteryDialog()
             }
-            context.startActivity(i)
-        }.onFailure {
-            val i = Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS).apply {
-                addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
-            }
-            context.startActivity(i)
         }
-        batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
     }
 
     LaunchedEffect(Unit) {
-        val firstRunPrefs = context.getSharedPreferences("linktovid_rapid_prefs", Context.MODE_PRIVATE)
-        if (!firstRunPrefs.getBoolean("first_perm_prompt_done", false)) {
-            firstRunPrefs.edit().putBoolean("first_perm_prompt_done", true).apply()
-            if (!termuxPermGranted) {
-                termuxPermLauncher.launch(termuxPermName)
-            }
-            if (!batteryIgnored) {
-                requestBatteryExclusion()
-            }
-            if (TermuxBridge.isTermuxInstalled(context) && !pm.isIgnoringBatteryOptimizations("com.termux")) {
-                showTermuxBatteryDialog = true
-            }
+        termuxPermGranted = ContextCompat.checkSelfPermission(context, termuxPermName) == PackageManager.PERMISSION_GRANTED
+        batteryIgnored = pm.isIgnoringBatteryOptimizations(context.packageName)
+        if (!termuxPermGranted) {
+            chainingPerms = true
+            termuxPermLauncher.launch(termuxPermName)
+        } else if (!batteryIgnored) {
+            chainingPerms = true
+            requestBatteryExclusion()
+        } else {
+            maybeShowTermuxBatteryDialog()
         }
     }
 
