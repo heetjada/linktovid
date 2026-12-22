@@ -5,6 +5,9 @@ on:
     branches: [ main, master ]
   workflow_dispatch:
 
+permissions:
+  contents: write
+
 jobs:
   build-rapid-apk:
     runs-on: ubuntu-latest
@@ -89,3 +92,41 @@ jobs:
         with:
           name: Linktovid-Rapid-Windows-exe
           path: rapid-windows/dist/Linktovid-Rapid-Windows.exe
+
+  publish-release:
+    needs:
+      - build-rapid-apk
+      - build-standalone-apk
+      - build-windows-exe
+      - build-rapid-windows-exe
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: release-files
+      - name: Prepare clean filenames
+        run: |
+          mkdir -p dist
+          cp release-files/Linktovid-Rapid-debug-apk/app-debug.apk dist/Linktovid-Rapid.apk
+          cp release-files/Linktovid-Standard-debug-apk/app-debug.apk dist/Linktovid-Standalone.apk
+          cp release-files/Linktovid-Windows-exe/Linktovid-Windows.exe dist/Linktovid-Windows.exe
+          cp release-files/Linktovid-Rapid-Windows-exe/Linktovid-Rapid-Windows.exe dist/Linktovid-Rapid-Windows.exe
+      - name: Publish public GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: latest
+          name: Linktovid (Latest)
+          make_latest: true
+          generate_release_notes: true
+          body: |
+            Public downloads for all 4 Linktovid editions (no GitHub login required):
+            - **Linktovid-Rapid.apk** — Android + Termux (fastest)
+            - **Linktovid-Standalone.apk** — Android (no Termux needed)
+            - **Linktovid-Windows.exe** — Windows desktop
+            - **Linktovid-Rapid-Windows.exe** — Windows Rapid edition
+          files: |
+            dist/Linktovid-Rapid.apk
+            dist/Linktovid-Standalone.apk
+            dist/Linktovid-Windows.exe
+            dist/Linktovid-Rapid-Windows.exe

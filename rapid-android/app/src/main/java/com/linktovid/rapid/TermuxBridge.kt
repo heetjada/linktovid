@@ -53,7 +53,7 @@ object TermuxBridge {
     }
 
     fun extractFirstUrl(text: String): String? {
-        val regex = Regex("""https?://[^\s<>"']+""", RegexOption.IGNORE_CASE)
+        val regex = Regex("""https?://[^\s<>"]+""", RegexOption.IGNORE_CASE)
         return regex.find(text)?.value
     }
 

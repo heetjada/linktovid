@@ -21,7 +21,7 @@ DEFAULT_BACKUP_CHANNEL_LINK = "https://t.me/+0shfj5Rk8vVjYWVl"
 
 LINKTOVID_DIR = Path.home() / ".linktovid"
 BOTS_CONFIG_PATH = LINKTOVID_DIR / "bots.json"
-URL_REGEX = re.compile(r"https?://[^\s<>\"']+", re.IGNORECASE)
+URL_REGEX = re.compile(r"https?://[^\s<>\"]+", re.IGNORECASE)
 
 
 def load_bot_config(bot_id: str | None) -> dict:
@@ -184,7 +184,7 @@ def run_sleep_watcher(bot_id_arg: str | None):
                             continue
                         m = URL_REGEX.search(text)
                         if m:
-                            url = re.sub(r"^https?", lambda g: g.group(0).lower(), m.group(0))
+                            url = re.sub(r"^https?", lambda g: g.group(0).lower(), m.group(0).rstrip(".,;)>\"'"))
                             with open(queue_file, "a", encoding="utf-8") as qf:
                                 qf.write(json.dumps({"url": url, "title": "", "chat_id": chat_id}) + "\n")
                             wake_needed = True
