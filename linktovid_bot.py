@@ -270,6 +270,8 @@ download_lock = asyncio.Lock()
 upload_lock = asyncio.Lock()
 jobs: dict[int, dict] = {}
 pending_titles: dict[int, dict] = {}
+pending_qualities: dict[int, dict] = {}
+pending_deep_scans: dict[int, dict] = {}
 
 
 
@@ -592,7 +594,277 @@ async def fast_upload_file(client: TelegramClient, file_path: str, progress_cb, 
                 pass
 
 
+REFERER_MAP = {
+    "klubnichka-hd.com": "https://youperv.com/",
+    "pornhouse.me": "https://pornhouse.me/",
+    "porngrey.net": "https://www.porngrey.net/",
+}
+
+
+def resolve_referer(url: str, explicit_referer: str = "") -> str:
+    if explicit_referer:
+        return explicit_referer
+    parsed = urlparse(url)
+    host = (parsed.netloc or "").lower()
+    for domain, ref in REFERER_MAP.items():
+        if domain in host:
+            return ref
+    return f"{parsed.scheme}://{parsed.netloc}/"
+
+
+def looks_like_hls(url: str) -> bool:
+    low = url.lower()
+    path = urlparse(url).path.lower()
+    return path.endswith(".m3u8") or ".m3u8?" in low or ".m3u8&" in low or "mpegurl" in low
+
+
+def is_expiring_link(url: str) -> bool:
+    low = url.lower()
+    return any(tok in low for tok in ("timestamp=", "expires=", "md5=", "sig=", "/get_stream/"))
+
+
+def _parse_hls_manifest_text(manifest: str, base_url: str) -> list:
+    """Parse #EXT-X-STREAM-INF entries from an HLS master playlist into deduplicated quality dicts."""
+    from urllib.parse import urljoin
+    lines = [ln.strip() for ln in manifest.splitlines() if ln.strip()]
+    variants = []
+    seen_heights = {}
+    i = 0
+    while i < len(lines):
+        ln = lines[i]
+        if ln.upper().startswith("#EXT-X-STREAM-INF:"):
+            attrs = ln.split(":", 1)[1]
+            m_res = re.search(r"RESOLUTION\s*=\s*(\d+)x(\d+)", attrs, flags=re.IGNORECASE)
+            m_bw = re.search(r"BANDWIDTH\s*=\s*(\d+)", attrs, flags=re.IGNORECASE)
+            height = int(m_res.group(2)) if m_res else 0
+            bw = int(m_bw.group(1)) if m_bw else 0
+            j = i + 1
+            while j < len(lines) and lines[j].startswith("#"):
+                j += 1
+            if j < len(lines):
+                var_url = urljoin(base_url, lines[j])
+                label = f"{height}p" if height > 0 else (f"{max(1, bw // 1000)}k" if bw else "Stream")
+                key = height if height > 0 else label
+                prev = seen_heights.get(key)
+                if prev is None or bw > prev["bandwidth"]:
+                    seen_heights[key] = {
+                        "label": label,
+                        "height": height,
+                        "bandwidth": bw,
+                        "url": var_url,
+                    }
+            i = j + 1
+            continue
+        i += 1
+    variants = list(seen_heights.values())
+    variants.sort(key=lambda v: (v["height"], v["bandwidth"]))
+    return variants
+
+
+def parse_hls_variants(url: str, referer: str = "") -> list:
+    """Fetch an HLS master playlist and return available quality options (480p, 720p, 1080p, etc.)."""
+    import urllib.request
+    ref = resolve_referer(url, referer)
+    try:
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": BROWSER_UA,
+                "Referer": ref,
+                "Accept": "*/*",
+            },
+        )
+        with urllib.request.urlopen(req, timeout=10) as resp:
+            body = resp.read(512 * 1024).decode("utf-8", errors="ignore")
+        if "#EXT-X-STREAM-INF" not in body.upper():
+            return []
+        return _parse_hls_manifest_text(body, url)
+    except Exception:
+        return []
+
+
+def hls_quality_buttons(job_id: int, variants: list):
+    row = []
+    rows = []
+    for idx, v in enumerate(variants):
+        row.append(Button.inline(f"🎬 {v['label']}", data=f"quality:{job_id}:{idx}".encode()))
+        if len(row) == 3:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([Button.inline("❌ Cancel", data=f"cancel:{job_id}".encode())])
+    return rows
+
+
+def format_size_mb(num_bytes: int | float) -> str:
+    if not num_bytes or num_bytes <= 0:
+        return ""
+    mb = num_bytes / (1024 * 1024)
+    if mb >= 1024:
+        return f"{mb / 1024:.2f} GB"
+    return f"{mb:.0f} MB" if mb >= 10 else f"{mb:.1f} MB"
+
+
+def format_duration_hms(seconds: int | float) -> str:
+    if not seconds or seconds <= 0:
+        return ""
+    s = int(seconds)
+    h, rem = divmod(s, 3600)
+    m, sec = divmod(rem, 60)
+    return f"{h}:{m:02d}:{sec:02d}" if h else f"{m}:{sec:02d}"
+
+
+def probe_stream_size(url: str, referer: str = "") -> int:
+    """Fast Range 0-0 / HEAD probe to read total byte size without downloading the file."""
+    if not shutil.which("curl"):
+        return 0
+    ref = resolve_referer(url, referer)
+    try:
+        proc = subprocess.run(
+            [
+                "curl", "-sD", "-", "-o", "/dev/null", "-r", "0-0", "-L",
+                "--connect-timeout", "6", "--max-time", "8",
+                "-A", BROWSER_UA, "-e", ref, url,
+            ],
+            capture_output=True, text=True, timeout=10,
+        )
+        headers = proc.stdout or ""
+        m_cr = re.search(r"content-range:\s*bytes\s+\d+-\d+/(\d+)", headers, flags=re.IGNORECASE)
+        if m_cr:
+            return int(m_cr.group(1))
+        m_cl = re.search(r"content-length:\s*(\d+)", headers, flags=re.IGNORECASE)
+        if m_cl:
+            val = int(m_cl.group(1))
+            if val > 10000:
+                return val
+    except Exception:
+        pass
+    return 0
+
+
+def _parse_deep_scan_html(html: str, page_url: str) -> dict:
+    title = ""
+    thumb = ""
+    duration = 0
+    m_t = re.search(r'<meta[^>]+property=["\']og:title["\'][^>]+content=["\']([^"\']+)["\']', html, flags=re.IGNORECASE)
+    if not m_t:
+        m_t = re.search(r"<title[^>]*>([^<]+)</title>", html, flags=re.IGNORECASE)
+    if m_t:
+        title = re.sub(r"\s+", " ", m_t.group(1)).strip()[:120]
+
+    m_img = re.search(r'<meta[^>]+property=["\']og:image["\'][^>]+content=["\'](https?://[^"\']+)["\']', html, flags=re.IGNORECASE)
+    if not m_img:
+        m_img = re.search(r'<video[^>]+poster=["\'](https?://[^"\']+)["\']', html, flags=re.IGNORECASE)
+    if m_img:
+        thumb = m_img.group(1).strip()
+
+    m_dur = re.search(r'"duration"\s*:\s*"?(?:PT)?(?:(\d+)H)?(?:(\d+)M)?(?:(\d+)S)?"?', html, flags=re.IGNORECASE)
+    if m_dur and any(m_dur.groups()):
+        h = int(m_dur.group(1) or 0)
+        mi = int(m_dur.group(2) or 0)
+        sc = int(m_dur.group(3) or 0)
+        duration = h * 3600 + mi * 60 + sc
+
+    patterns = [
+        r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
+        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'["\']?(?:file|video_url|contentUrl|src)["\']?\s*[:=]\s*["\'](https?:\\?/\\?/[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'(https?://[^"\'\s<>]+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\'\s<>]*)?)',
+    ]
+    bad = ("blank.mp4", "fluidplayer.com/static", "/static/", "preview", "trailer", "thumb", "poster", "sprite", "ad_", "ads/")
+    seen = set()
+    urls = []
+    for pat in patterns:
+        for raw in re.findall(pat, html, flags=re.IGNORECASE):
+            u = raw.strip().replace("\\/", "/").replace("&amp;", "&").strip("'\" ")
+            if not u.startswith(("http://", "https://")) or u in seen:
+                continue
+            if any(b in u.lower() for b in bad):
+                continue
+            seen.add(u)
+            urls.append(u)
+    return {"title": title, "thumb": thumb, "duration": duration, "urls": urls}
+
+
+def deep_scan_webpage(page_url: str) -> dict:
+    """On-demand 9xbuddy-style scan: returns title, thumb, duration, and quality+size options."""
+    import urllib.request
+    ref = resolve_referer(page_url)
+    info = {"title": "", "thumb": "", "duration": 0, "options": []}
+
+    # 1. Try fast yt-dlp JSON metadata dump first (no download)
+    if shutil.which("yt-dlp"):
+        try:
+            proc = subprocess.run(
+                ["yt-dlp", "--dump-single-json", "--no-warnings", "--no-playlist", "--socket-timeout", "15", page_url],
+                capture_output=True, text=True, timeout=20,
+            )
+            if proc.returncode == 0 and (proc.stdout or "").strip().startswith("{"):
+                data = json.loads(proc.stdout)
+                info["title"] = (data.get("title") or "").strip()[:120]
+                info["thumb"] = (data.get("thumbnail") or "").strip()
+                info["duration"] = int(data.get("duration") or 0)
+                by_h = {}
+                for f in data.get("formats") or []:
+                    u = f.get("url") or ""
+                    if not u.startswith(("http://", "https://")):
+                        continue
+                    vcodec = (f.get("vcodec") or "").lower()
+                    if vcodec == "none":
+                        continue
+                    h = int(f.get("height") or 0)
+                    sz = int(f.get("filesize") or f.get("filesize_approx") or 0)
+                    label = f"{h}p" if h > 0 else "Video"
+                    prev = by_h.get(label)
+                    if prev is None or (sz > prev["size"]):
+                        by_h[label] = {"label": label, "height": h, "size": sz, "url": u, "referer": page_url}
+                opts = sorted(by_h.values(), key=lambda x: (x["height"], x["size"]))
+                if opts:
+                    info["options"] = opts[:6]
+                    return info
+        except Exception:
+            pass
+
+    # 2. HTML fallback scraper (extracts meta tags + direct .mp4 / .m3u8 streams)
+    try:
+        req = urllib.request.Request(
+            page_url,
+            headers={"User-Agent": BROWSER_UA, "Referer": ref, "Accept": "text/html,*/*"},
+        )
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            html = resp.read(2 * 1024 * 1024).decode("utf-8", errors="ignore")
+    except Exception:
+        return info
+
+    parsed = _parse_deep_scan_html(html, page_url)
+    info["title"] = parsed["title"] or info["title"]
+    info["thumb"] = parsed["thumb"] or info["thumb"]
+    info["duration"] = parsed["duration"] or info["duration"]
+
+    opts = []
+    for u in parsed["urls"][:6]:
+        if looks_like_hls(u):
+            variants = parse_hls_variants(u, referer=page_url)
+            if variants:
+                for v in variants:
+                    opts.append({"label": v["label"], "height": v["height"], "size": 0, "url": v["url"], "referer": page_url})
+                continue
+            opts.append({"label": "HLS", "height": 720, "size": 0, "url": u, "referer": page_url})
+        else:
+            sz = probe_stream_size(u, referer=page_url)
+            m_q = re.search(r"(?:^|[^0-9])(360|480|720|1080|1440|2160)p?(?:[^0-9]|$)", u)
+            h = int(m_q.group(1)) if m_q else 0
+            label = f"{h}p" if h else "MP4"
+            opts.append({"label": label, "height": h, "size": sz, "url": u, "referer": page_url})
+    info["options"] = opts[:6]
+    return info
+
+
 def looks_like_direct_video(url: str) -> bool:
+    if looks_like_hls(url):
+        return False
     path = urlparse(url).path.lower()
     if any(path.endswith(ext) for ext in DIRECT_VIDEO_EXTS):
         return True
@@ -600,6 +872,65 @@ def looks_like_direct_video(url: str) -> bool:
     if "googleusercontent.com" in low or "mime=video/mp4" in low or any(f"{ext}?" in low or f"{ext}&" in low for ext in DIRECT_VIDEO_EXTS):
         return True
     return False
+
+
+def is_valid_video_file(path: str) -> bool:
+    if not path or not os.path.exists(path):
+        return False
+    try:
+        size = os.path.getsize(path)
+        if size <= 10000:
+            return False
+        with open(path, "rb") as f:
+            head = f.read(512).lstrip().lower()
+        if head.startswith((b"<!doctype html", b"<html", b"<head", b"<script", b"<?xml")):
+            return False
+    except Exception:
+        return False
+    if shutil.which("ffprobe"):
+        try:
+            proc = subprocess.run(
+                [
+                    "ffprobe", "-v", "error",
+                    "-select_streams", "v:0",
+                    "-show_entries", "stream=codec_type:format=duration",
+                    "-of", "default=noprint_wrappers=1:nokey=1",
+                    path,
+                ],
+                capture_output=True, text=True, timeout=15,
+            )
+            out = (proc.stdout or "").strip()
+            if proc.returncode != 0 or "video" not in out:
+                return False
+        except Exception:
+            pass
+    return True
+
+
+def resolve_final_url(url: str, referer: str) -> tuple:
+    """Follow 302 redirects (e.g. porngrey /get_stream/) and return (final_url, content_type)."""
+    if not shutil.which("curl"):
+        return url, ""
+    try:
+        proc = subprocess.run(
+            [
+                "curl", "-sL", "-o", "/dev/null", "-r", "0-0",
+                "--connect-timeout", "10", "--max-time", "15",
+                "-A", BROWSER_UA, "-e", referer,
+                "-w", "%{url_effective}\n%{content_type}\n%{http_code}",
+                url,
+            ],
+            capture_output=True, text=True, timeout=20,
+        )
+        lines = (proc.stdout or "").strip().splitlines()
+        if len(lines) >= 3:
+            eff_url, ctype, code = lines[0].strip(), lines[1].strip().lower(), lines[2].strip()
+            if eff_url.startswith(("http://", "https://")) and code in ("200", "206"):
+                return eff_url, ctype
+            return url, ctype
+    except Exception:
+        pass
+    return url, ""
 
 
 def _pick_best_html_video(candidates: list) -> str:
@@ -622,11 +953,14 @@ def _pick_best_html_video(candidates: list) -> str:
     mp4s = [u for u in cleaned if ".mp4" in u.lower()]
     if mp4s:
         return mp4s[0]
+    m3u8s = [u for u in cleaned if ".m3u8" in u.lower()]
+    if m3u8s:
+        return m3u8s[0]
     return cleaned[0]
 
 
 def extract_html_video_url(page_url: str) -> str:
-    """Scrape a direct video URL (.mp4/.mkv/.webm) from a webpage HTML response."""
+    """Scrape a direct video URL (.mp4/.mkv/.webm/.m3u8) from a webpage HTML response."""
     import urllib.request
     try:
         req = urllib.request.Request(
@@ -647,15 +981,65 @@ def extract_html_video_url(page_url: str) -> str:
 
     patterns = [
         r'<meta[^>]+property=["\']og:video(?::url|:secure_url)?["\'][^>]+content=["\'](https?://[^"\']+)["\']',
-        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
-        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
-        r'["\']?(?:file|video_url|contentUrl|src)["\']?\s*[:=]\s*["\'](https?:\\?/\\?/[^"\']+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\']*)?)["\']',
-        r'(https?://[^"\'\s<>]+\.(?:mp4|mkv|webm|m4v)(?:\?[^"\'\s<>]*)?)',
+        r'<source[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'<video[^>]+src=["\'](https?://[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'["\']?(?:file|video_url|contentUrl|src)["\']?\s*[:=]\s*["\'](https?:\\?/\\?/[^"\']+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\']*)?)["\']',
+        r'(https?://[^"\'\s<>]+\.(?:mp4|mkv|webm|m4v|m3u8)(?:\?[^"\'\s<>]*)?)',
     ]
     found = []
     for pat in patterns:
         found.extend(re.findall(pat, html, flags=re.IGNORECASE))
     return _pick_best_html_video(found)
+
+
+def download_hls_ffmpeg(url: str, out_path: str, loop, status_msg, job: dict, btn, referer: str = "") -> bool:
+    if not shutil.which("ffmpeg"):
+        return False
+    ref = resolve_referer(url, referer)
+    hdrs = f"Referer: {ref}\r\nUser-Agent: {BROWSER_UA}\r\n"
+    cmd = [
+        "ffmpeg", "-y", "-hide_banner", "-loglevel", "warning", "-stats",
+        "-headers", hdrs,
+        "-i", url,
+        "-c", "copy",
+        "-bsf:a", "aac_adtstoasc",
+        "-movflags", "+faststart",
+        out_path,
+    ]
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+    job["proc"] = proc
+    last_edit = 0.0
+    try:
+        if proc.stdout:
+            for line in proc.stdout:
+                if job["cancelled"]:
+                    proc.kill()
+                    return False
+                m_time = re.search(r"time=([0-9:.]+)", line)
+                m_size = re.search(r"size=\s*([0-9.]+[A-Za-z]+)", line)
+                if m_time or m_size:
+                    now = time.monotonic()
+                    if now - last_edit >= EDIT_INTERVAL_SEC:
+                        last_edit = now
+                        parts = []
+                        if m_size:
+                            parts.append(m_size.group(1))
+                        if m_time:
+                            parts.append(m_time.group(1))
+                        asyncio.run_coroutine_threadsafe(
+                            safe_edit(status_msg, f"Downloading HLS stream... {' • '.join(parts)}", buttons=btn),
+                            loop,
+                        )
+        rc = proc.wait(timeout=1800)
+        return rc == 0 and is_valid_video_file(out_path)
+    except Exception:
+        try:
+            proc.kill()
+        except Exception:
+            pass
+        return False
+    finally:
+        job["proc"] = None
 
 
 def _run_aria2_with_progress(
@@ -742,7 +1126,7 @@ def _run_aria2_with_progress(
                             loop,
                         )
         rc = proc.wait(timeout=timeout_sec)
-        ok = rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
+        ok = rc == 0 and is_valid_video_file(out_path)
         return ok, stalled
     except Exception:
         try:
@@ -757,11 +1141,13 @@ def _run_aria2_with_progress(
 def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, btn, referer: str = "") -> bool:
     if not shutil.which("aria2c"):
         return False
-    parsed = urlparse(url)
-    ref = referer or f"{parsed.scheme}://{parsed.netloc}/"
+    ref = resolve_referer(url, referer)
+    eff_url, ctype = resolve_final_url(url, ref)
+    if "text/html" in ctype:
+        return False
 
     ok, _ = _run_aria2_with_progress(
-        url, out_path, loop, status_msg, job, btn,
+        eff_url, out_path, loop, status_msg, job, btn,
         conns=16, referer=ref, low_speed_limit="50K",
         prefix="Downloading", timeout_sec=1800,
     )
@@ -775,7 +1161,7 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
         loop,
     )
     ok4, _ = _run_aria2_with_progress(
-        url, out_path, loop, status_msg, job, btn,
+        eff_url, out_path, loop, status_msg, job, btn,
         conns=4, referer=ref, low_speed_limit="",
         prefix="Resuming", timeout_sec=1200,
     )
@@ -785,26 +1171,49 @@ def download_direct_aria2(url: str, out_path: str, loop, status_msg, job: dict, 
 def download_direct_curl(url: str, out_path: str, job: dict, referer: str = "") -> bool:
     if not shutil.which("curl"):
         return False
-    parsed = urlparse(url)
-    ref = referer or f"{parsed.scheme}://{parsed.netloc}/"
+    ref = resolve_referer(url, referer)
+    eff_url, ctype = resolve_final_url(url, ref)
+    if "text/html" in ctype:
+        return False
     cmd = [
         "curl", "-L", "-C", "-", "--retry", "5", "--retry-delay", "3",
         "--connect-timeout", "15", "--max-time", "1800",
-        "-A", BROWSER_UA, "-e", ref, "-o", out_path, url,
+        "-A", BROWSER_UA, "-e", ref, "-o", out_path, eff_url,
     ]
     rc = run_cancellable(cmd, job, timeout=1860)
-    return rc == 0 and os.path.exists(out_path) and os.path.getsize(out_path) > 10000
+    return rc == 0 and is_valid_video_file(out_path)
 
 
-def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, btn) -> dict:
+def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, btn, explicit_referer: str = "") -> dict:
     direct_path = os.path.join(work_dir, "video.mp4")
     downloaded_file = None
+    ref = resolve_referer(url, explicit_referer)
 
-    if looks_like_direct_video(url):
-        if download_direct_aria2(url, direct_path, loop, status_msg, job, btn):
+    if looks_like_hls(url):
+        asyncio.run_coroutine_threadsafe(
+            safe_edit(status_msg, "Downloading HLS stream (.m3u8)...", buttons=btn), loop
+        )
+        if download_hls_ffmpeg(url, direct_path, loop, status_msg, job, btn, referer=ref):
             downloaded_file = direct_path
-        elif not job["cancelled"] and download_direct_curl(url, direct_path, job):
+    elif looks_like_direct_video(url):
+        if download_direct_aria2(url, direct_path, loop, status_msg, job, btn, referer=ref):
             downloaded_file = direct_path
+        elif not job["cancelled"] and download_direct_curl(url, direct_path, job, referer=ref):
+            downloaded_file = direct_path
+    else:
+        # Probe Content-Type for extensionless URLs (e.g. /vid/id/720)
+        eff_url, ctype = resolve_final_url(url, ref)
+        if "mpegurl" in ctype or looks_like_hls(eff_url):
+            asyncio.run_coroutine_threadsafe(
+                safe_edit(status_msg, "Downloading HLS stream (.m3u8)...", buttons=btn), loop
+            )
+            if download_hls_ffmpeg(eff_url, direct_path, loop, status_msg, job, btn, referer=ref):
+                downloaded_file = direct_path
+        elif ctype.startswith("video/"):
+            if download_direct_aria2(eff_url, direct_path, loop, status_msg, job, btn, referer=ref):
+                downloaded_file = direct_path
+            elif not job["cancelled"] and download_direct_curl(eff_url, direct_path, job, referer=ref):
+                downloaded_file = direct_path
 
     if downloaded_file is None:
         if job["cancelled"]:
@@ -838,38 +1247,39 @@ def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, b
             "noplaylist": True,
             "quiet": True,
             "continuedl": True,
-            "retries": 10,
-            "fragment_retries": 10,
-            "concurrent_fragment_downloads": 16,
-            "http_headers": {"User-Agent": BROWSER_UA, "Referer": url},
+            "socket_timeout": 15,
+            "retries": 3,
+            "fragment_retries": 5,
+            "concurrent_fragment_downloads": 8,
+            "http_headers": {"User-Agent": BROWSER_UA, "Referer": ref},
             "progress_hooks": [progress_hook],
         }
-        if shutil.which("aria2c"):
-            ydl_opts["external_downloader"] = "aria2c"
-            ydl_opts["external_downloader_args"] = {
-                "default": ["-x", "16", "-s", "16", "-k", "1M", "--min-split-size=1M", "--file-allocation=none"]
-            }
 
         ydl_err = None
         try:
             with yt_dlp.YoutubeDL(ydl_opts) as ydl:
                 info = ydl.extract_info(url, download=True)
-                downloaded_file = ydl.prepare_filename(info)
-                mp4_candidate = os.path.splitext(downloaded_file)[0] + ".mp4"
+                cand = ydl.prepare_filename(info)
+                mp4_candidate = os.path.splitext(cand)[0] + ".mp4"
                 if os.path.exists(mp4_candidate):
-                    downloaded_file = mp4_candidate
+                    cand = mp4_candidate
+                if is_valid_video_file(cand):
+                    downloaded_file = cand
         except Exception as e:
             ydl_err = e
 
-        # Fallback for unsupported HTML video pages: scrape direct .mp4 and pass page URL as Referer
-        if (downloaded_file is None or not os.path.exists(downloaded_file)) and not job["cancelled"]:
+        # Fallback for unsupported HTML video pages: scrape direct .mp4/.m3u8 and pass page URL as Referer
+        if downloaded_file is None and not job["cancelled"] and not looks_like_direct_video(url) and not looks_like_hls(url):
             asyncio.run_coroutine_threadsafe(
                 safe_edit(status_msg, "Scanning webpage for direct video stream...", buttons=btn),
                 loop,
             )
             scraped_url = extract_html_video_url(url)
             if scraped_url:
-                if download_direct_aria2(scraped_url, direct_path, loop, status_msg, job, btn, referer=url):
+                if looks_like_hls(scraped_url):
+                    if download_hls_ffmpeg(scraped_url, direct_path, loop, status_msg, job, btn, referer=url):
+                        downloaded_file = direct_path
+                elif download_direct_aria2(scraped_url, direct_path, loop, status_msg, job, btn, referer=url):
                     downloaded_file = direct_path
                 elif not job["cancelled"] and download_direct_curl(scraped_url, direct_path, job, referer=url):
                     downloaded_file = direct_path
@@ -878,8 +1288,8 @@ def download_and_prepare(url: str, work_dir: str, loop, status_msg, job: dict, b
 
     if job["cancelled"]:
         raise asyncio.CancelledError()
-    if not downloaded_file or not os.path.exists(downloaded_file):
-        raise RuntimeError("Downloaded file not found.")
+    if not downloaded_file or not is_valid_video_file(downloaded_file):
+        raise RuntimeError("Server did not return a valid video stream (it may be expired, IP-locked, or require cookies).")
 
     final_path, duration, width, height, thumb_path = finalize_video_metadata(downloaded_file, work_dir, job)
     return {
@@ -935,7 +1345,31 @@ async def callback_handler(event):
         pending = pending_titles.get(event.chat_id)
         if pending and pending.get("job_id") == job_id and not pending["future"].done():
             pending["future"].set_result(None)
+        pq = pending_qualities.get(event.chat_id)
+        if pq and pq.get("job_id") == job_id and not pq["future"].done():
+            pq["future"].set_result(None)
         await event.answer("Cancelling...")
+    elif data.startswith("deepscan:"):
+        job_id = int(data.split(":", 1)[1])
+        ds = pending_deep_scans.pop(job_id, None)
+        if not ds:
+            await event.answer("Scan expired — resend the webpage link with /scan <url>.")
+            return
+        await event.answer("Scanning webpage...")
+        asyncio.create_task(run_deep_scan_flow(event.chat_id, ds["url"], event.message_id))
+        return
+    elif data.startswith("quality:"):
+        parts = data.split(":")
+        job_id = int(parts[1])
+        idx = int(parts[2])
+        pq = pending_qualities.get(event.chat_id)
+        if pq and pq.get("job_id") == job_id and not pq["future"].done():
+            variants = pq.get("variants", [])
+            if 0 <= idx < len(variants):
+                pq["future"].set_result(variants[idx])
+                await event.answer(f"Selected {variants[idx]['label']}")
+                return
+        await event.answer("Expired")
     elif data.startswith("autotitle:"):
         job_id = int(data.split(":", 1)[1])
         pending = pending_titles.get(event.chat_id)
@@ -963,6 +1397,62 @@ async def process_video_job(chat_id: int, url: str, status_msg, reply_to_id: int
 
     try:
         custom_title = preset_title
+        priority_task = None
+        title_msg = status_msg
+
+        # For HLS master playlists (.m3u8), offer 480p / 720p / 1080p quality buttons if multiple exist.
+        # Single-variant / media playlists skip this instantly with zero delay.
+        explicit_ref = ""
+        if looks_like_hls(url):
+            explicit_ref = resolve_referer(url)
+            variants = await asyncio.to_thread(parse_hls_variants, url, explicit_ref)
+            if len(variants) >= 2:
+                # Default to 720p; if unavailable, pick highest <= 720p, else lowest available
+                exact_720 = [v for v in variants if v["height"] == 720]
+                under_720 = [v for v in variants if 0 < v["height"] < 720]
+                default_var = exact_720[-1] if exact_720 else (under_720[-1] if under_720 else variants[0])
+
+                q_fut = loop.create_future()
+                pending_qualities[chat_id] = {"future": q_fut, "job_id": job_id, "variants": variants}
+                q_labels = " / ".join(v["label"] for v in variants)
+                await safe_edit(
+                    status_msg,
+                    f"Select video quality ({q_labels}) within 6s (defaults to {default_var['label']}):",
+                    buttons=hls_quality_buttons(job_id, variants),
+                )
+                try:
+                    chosen = await asyncio.wait_for(q_fut, timeout=6.0)
+                    if chosen is None or job["cancelled"]:
+                        raise asyncio.CancelledError()
+                    url = chosen["url"]
+                except asyncio.TimeoutError:
+                    url = default_var["url"]
+                finally:
+                    pending_qualities.pop(chat_id, None)
+
+        # Expiring signed links (?timestamp=, ?expires=, /get_stream/) start downloading
+        # IMMEDIATELY in parallel with the 30s title prompt to beat the link expiry.
+        if custom_title is None and is_expiring_link(url):
+            async def _priority_download():
+                async with download_lock:
+                    for dl_attempt in range(5):
+                        try:
+                            return await asyncio.to_thread(
+                                download_and_prepare, url, work_dir, loop, status_msg, job, btn, explicit_ref
+                            )
+                        except asyncio.CancelledError:
+                            raise
+                        except Exception:
+                            if job["cancelled"] or dl_attempt == 4:
+                                raise
+                            await asyncio.sleep(3)
+            priority_task = asyncio.create_task(_priority_download())
+            title_msg = await client.send_message(
+                chat_id,
+                "Expiring link detected — downloading at full priority while checking title...",
+                reply_to=reply_to_id,
+            )
+
         if custom_title is None:
             auto_title = await loop.run_in_executor(None, detect_auto_title, url)
             fut = loop.create_future()
@@ -975,43 +1465,52 @@ async def process_video_job(chat_id: int, url: str, status_msg, reply_to_id: int
             else:
                 prompt_text = "Send a title for this video within 30s (or tap No Title):"
             await safe_edit(
-                status_msg,
+                title_msg,
                 prompt_text,
                 buttons=title_buttons(job_id, has_auto=bool(auto_title)),
             )
             try:
                 res = await asyncio.wait_for(fut, timeout=30.0)
                 if res is None or job["cancelled"]:
+                    if priority_task:
+                        priority_task.cancel()
                     raise asyncio.CancelledError()
                 custom_title = res
             except asyncio.TimeoutError:
                 custom_title = auto_title
             finally:
                 pending_titles.pop(chat_id, None)
+                if title_msg is not status_msg:
+                    await safe_delete(title_msg)
 
         if job["cancelled"]:
+            if priority_task:
+                priority_task.cancel()
             raise asyncio.CancelledError()
 
-        if download_lock.locked():
-            await safe_edit(status_msg, "Queued — waiting for current download...", buttons=btn)
+        if priority_task is not None:
+            result = await priority_task
+        else:
+            if download_lock.locked():
+                await safe_edit(status_msg, "Queued — waiting for current download...", buttons=btn)
 
-        async with download_lock:
-            if job["cancelled"]:
-                raise asyncio.CancelledError()
-            for dl_attempt in range(5):
-                try:
-                    await safe_edit(status_msg, "Starting download...", buttons=btn)
-                    result = await asyncio.to_thread(
-                        download_and_prepare, url, work_dir, loop, status_msg, job, btn
-                    )
-                    break
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    if job["cancelled"] or dl_attempt == 4:
+            async with download_lock:
+                if job["cancelled"]:
+                    raise asyncio.CancelledError()
+                for dl_attempt in range(5):
+                    try:
+                        await safe_edit(status_msg, "Starting download...", buttons=btn)
+                        result = await asyncio.to_thread(
+                            download_and_prepare, url, work_dir, loop, status_msg, job, btn, explicit_ref
+                        )
+                        break
+                    except asyncio.CancelledError:
                         raise
-                    await safe_edit(status_msg, "Network changed, resuming download...", buttons=btn)
-                    await asyncio.sleep(5)
+                    except Exception:
+                        if job["cancelled"] or dl_attempt == 4:
+                            raise
+                        await safe_edit(status_msg, "Network changed, resuming download...", buttons=btn)
+                        await asyncio.sleep(5)
 
         if result["size"] > MAX_VIDEO_BYTES:
             await safe_edit(status_msg, "Video is over the 3 GB limit.")
@@ -1079,19 +1578,121 @@ async def process_video_job(chat_id: int, url: str, status_msg, reply_to_id: int
             await safe_edit(status_msg, "❌ Cancelled.")
         else:
             msg_err = str(exc)
+            low_err = msg_err.lower()
+            pending_deep_scans[job_id] = {"url": url, "job_id": job_id}
+            ds_btn = [[Button.inline("🔍 Deep Scan Page", data=f"deepscan:{job_id}".encode())]]
             if "403" in msg_err or "Forbidden" in msg_err:
-                await safe_edit(status_msg, "This link is IP-locked or expired (403). Grab it on the same Wi-Fi/hotspot as your host and try again.")
+                await safe_edit(
+                    status_msg,
+                    "This stream is protected or expired (403). Send the direct website page link (or `/scan <page_url>`) to run a Deep Scan.",
+                    buttons=ds_btn,
+                )
+            elif any(k in low_err for k in ("timed out", "timeout", "no route to host", "connection reset", "failed to resolve", "unreachable")):
+                await safe_edit(
+                    status_msg,
+                    "Connection timed out or blocked by your network/ISP. Turn on a system-wide VPN, or send `/scan <page_url>` to try a Deep Scan.",
+                    buttons=ds_btn,
+                )
             else:
-                await safe_edit(status_msg, f"Could not download that link: {msg_err[:300]}")
+                await safe_edit(
+                    status_msg,
+                    f"Could not download directly: {msg_err[:220]}\n\nSend the direct website page link (or `/scan <page_url>`) to run a Deep Scan.",
+                    buttons=ds_btn,
+                )
     except Exception as exc:
         if job["cancelled"]:
             await safe_edit(status_msg, "❌ Cancelled.")
         else:
-            await safe_edit(status_msg, f"Error: {str(exc)[:300]}")
+            pending_deep_scans[job_id] = {"url": url, "job_id": job_id}
+            ds_btn = [[Button.inline("🔍 Deep Scan Page", data=f"deepscan:{job_id}".encode())]]
+            await safe_edit(
+                status_msg,
+                f"Stream could not be captured: {str(exc)[:220]}\n\nSend the direct website page link (or `/scan <page_url>`) to run a Deep Scan.",
+                buttons=ds_btn,
+            )
     finally:
         jobs.pop(job_id, None)
         touch_activity()
         shutil.rmtree(work_dir, ignore_errors=True)
+
+
+async def run_deep_scan_flow(chat_id: int, page_url: str, reply_to_id: int):
+    msg = await client.send_message(chat_id, "🔍 Running deep scan (title, thumbnail, quality & size)...", reply_to=reply_to_id)
+    scan = await asyncio.to_thread(deep_scan_webpage, page_url)
+    opts = scan.get("options") or []
+    if not opts:
+        await safe_edit(
+            msg,
+            "No downloadable video stream found on that page. If the site is blocked on your network, turn on a system-wide VPN and try `/scan <page_url>` again.",
+        )
+        return
+
+    # Pick default 720p (or highest <= 720p, else first)
+    exact_720 = [o for o in opts if o["height"] == 720]
+    under_720 = [o for o in opts if 0 < o["height"] < 720]
+    default_opt = exact_720[-1] if exact_720 else (under_720[-1] if under_720 else opts[0])
+
+    job_id = msg.id
+    job = {"task": None, "proc": None, "cancelled": False}
+    jobs[job_id] = job
+    fut = asyncio.get_running_loop().create_future()
+    pending_qualities[chat_id] = {"future": fut, "job_id": job_id, "variants": opts}
+
+    rows = []
+    row = []
+    for idx, o in enumerate(opts):
+        sz_txt = format_size_mb(o.get("size", 0))
+        btn_label = f"🎬 {o['label']} • {sz_txt}" if sz_txt else f"🎬 {o['label']}"
+        row.append(Button.inline(btn_label, data=f"quality:{job_id}:{idx}".encode()))
+        if len(row) == 2:
+            rows.append(row)
+            row = []
+    if row:
+        rows.append(row)
+    rows.append([Button.inline("❌ Cancel", data=f"cancel:{job_id}".encode())])
+
+    lines = ["**Deep Scan Result**"]
+    if scan.get("title"):
+        lines.append(f"Title: {scan['title']}")
+    dur = format_duration_hms(scan.get("duration", 0))
+    if dur:
+        lines.append(f"Length: {dur}")
+    lines.append(f"Pick quality within 6s (defaults to {default_opt['label']}):")
+    caption = "\n".join(lines)
+
+    preview_msg = msg
+    if scan.get("thumb"):
+        try:
+            preview_msg = await client.send_file(chat_id, file=scan["thumb"], caption=caption, buttons=rows, reply_to=reply_to_id)
+            await safe_delete(msg)
+        except Exception:
+            await safe_edit(msg, caption, buttons=rows)
+    else:
+        await safe_edit(msg, caption, buttons=rows)
+
+    try:
+        chosen = await asyncio.wait_for(fut, timeout=6.0)
+        if chosen is None or job["cancelled"]:
+            await safe_edit(preview_msg, "❌ Cancelled.")
+            return
+    except asyncio.TimeoutError:
+        chosen = default_opt
+    finally:
+        pending_qualities.pop(chat_id, None)
+
+    dl_status = await client.send_message(chat_id, f"Starting {chosen['label']} download...", reply_to=reply_to_id)
+    new_job = {"task": None, "proc": None, "cancelled": False}
+    jobs[dl_status.id] = new_job
+    new_job["task"] = asyncio.create_task(
+        process_video_job(chat_id, chosen["url"], dl_status, preset_title=scan.get("title") or "")
+    )
+
+
+@client.on(events.NewMessage(pattern=r"^/scan\s+(https?://\S+)"))
+async def scan_cmd(event):
+    touch_activity()
+    page_url = event.pattern_match.group(1).strip().rstrip(".,;)>\"'")
+    asyncio.create_task(run_deep_scan_flow(event.chat_id, page_url, event.id))
 
 
 @client.on(events.NewMessage)
@@ -1117,7 +1718,7 @@ async def link_handler(event):
             pending["future"].set_result(text.strip())
         return
 
-    url = re.sub(r"^https?", lambda m: m.group(0).lower(), match.group(0))
+    url = re.sub(r"^https?", lambda m: m.group(0).lower(), match.group(0).rstrip(".,;)>\"'"))
     if is_duplicate_request(event.chat_id, url):
         return
     status_msg = await event.reply("Starting...")
